@@ -35,6 +35,7 @@
 // ============================================================================
 // 1. INCLUDES & GLOBAL SETTINGS
 // ============================================================================
+#define _CRT_SECURE_NO_WARNINGS   // lets Visual Studio accept sprintf / fopen / strcat
 #include <stdlib.h>   // must be included BEFORE glut.h (avoids the 'exit' redefinition error)
 #include <stdio.h>
 #include <string.h>
@@ -237,24 +238,153 @@ void drawSignText(const char* text, float maxWidth, float capHeight) {
 
 // ============================================================================
 // 3. SOUND (BONUS)
+//    The program needs no sound files: at start-up a tiny synthesizer below
+//    creates the music and the 3 effects as .wav files in the Windows temp
+//    folder (%TEMP%\ChristmasMarketSounds\).
 //    Background music: MCI ("mpegvideo" device) so it can loop and play at the
 //    same time as the effects. Effects: PlaySound (asynchronous).
 // ============================================================================
-char soundDir[MAX_PATH] = "sounds\\";
+char soundDir[MAX_PATH] = "";
+const int SAMPLE_RATE = 22050;             // samples per second (mono)
+unsigned int noiseSeed = 7;
 
-void findSoundFolder() {
-	// Visual Studio runs the program from the project folder, but the .exe might
-	// also be started from the Debug folder, so try a few places.
-	const char* candidates[] = { "sounds\\", "..\\sounds\\", "..\\..\\sounds\\" };
-	for (int i = 0; i < 3; i++) {
-		char test[MAX_PATH];
-		sprintf(test, "%smusic.wav", candidates[i]);
-		if (GetFileAttributesA(test) != INVALID_FILE_ATTRIBUTES) {
-			GetFullPathNameA(candidates[i], MAX_PATH, soundDir, NULL);
-			return;
-		}
+float noise() {                            // random value in [-1, 1] (for bells / whoosh)
+	noiseSeed = noiseSeed * 1103515245u + 12345u;
+	return ((noiseSeed >> 8) & 0xFFFF) / 32767.5f - 1.0f;
+}
+float midiToFreq(int note) { return 440.0f * pow(2.0f, (note - 69) / 12.0f); }
+
+// A bell-like note: a few harmonics with a fast attack and an exponential fade-out
+void addBell(float* buf, int len, float start, float freq, float dur, float amp, float decay) {
+	const float mult[4] = { 1.0f, 2.0f, 3.0f, 4.2f };
+	const float gain[4] = { 1.0f, 0.45f, 0.2f, 0.12f };
+	int s0 = (int)(start * SAMPLE_RATE), n = (int)(dur * SAMPLE_RATE);
+	for (int i = 0; i < n && s0 + i < len; i++) {
+		float t = i / (float)SAMPLE_RATE;
+		float env = (t < 0.008f ? t / 0.008f : 1.0f) * exp(-decay * t);
+		float v = 0;
+		for (int h = 0; h < 4; h++) v += gain[h] * sin(2 * PI * freq * mult[h] * t);
+		buf[s0 + i] += amp * env * v;
 	}
-	printf("Warning: 'sounds' folder not found - running without sound.\n");
+}
+
+// A soft, rounder note (used for the bass line and the "stop" effect)
+void addSoft(float* buf, int len, float start, float freq, float dur, float amp) {
+	int s0 = (int)(start * SAMPLE_RATE), n = (int)(dur * SAMPLE_RATE);
+	for (int i = 0; i < n && s0 + i < len; i++) {
+		float t = i / (float)SAMPLE_RATE;
+		float env = (t < 0.02f ? t / 0.02f : 1.0f) * exp(-2.2f * t);
+		buf[s0 + i] += amp * env * (sin(2 * PI * freq * t) + 0.3f * sin(4 * PI * freq * t));
+	}
+}
+
+// A short burst of bright noise = one shake of sleigh bells
+void addJingle(float* buf, int len, float start, float amp) {
+	int s0 = (int)(start * SAMPLE_RATE), n = (int)(0.12f * SAMPLE_RATE);
+	float prev = 0;
+	for (int i = 0; i < n && s0 + i < len; i++) {
+		float t = i / (float)SAMPLE_RATE;
+		float r = noise();
+		buf[s0 + i] += amp * (r - prev) * exp(-30 * t) * (0.6f + 0.4f * sin(2 * PI * 6200 * t));
+		prev = r;
+	}
+}
+
+void write16(FILE* f, unsigned int v) { fputc(v & 0xFF, f); fputc((v >> 8) & 0xFF, f); }
+void write32(FILE* f, unsigned int v) { write16(f, v & 0xFFFF); write16(f, v >> 16); }
+
+// Normalises the samples and saves them as a 16-bit mono .wav file
+void saveWav(const char* file, float* buf, int len, float peak) {
+	char path[MAX_PATH];
+	sprintf(path, "%s%s", soundDir, file);
+	float maxV = 0.000001f;
+	for (int i = 0; i < len; i++) if (fabs(buf[i]) > maxV) maxV = (float)fabs(buf[i]);
+	FILE* f = fopen(path, "wb");
+	if (!f) return;
+	fwrite("RIFF", 1, 4, f); write32(f, 36 + len * 2); fwrite("WAVE", 1, 4, f);
+	fwrite("fmt ", 1, 4, f); write32(f, 16); write16(f, 1); write16(f, 1);   // PCM, mono
+	write32(f, SAMPLE_RATE); write32(f, SAMPLE_RATE * 2); write16(f, 2); write16(f, 16);
+	fwrite("data", 1, 4, f); write32(f, len * 2);
+	for (int i = 0; i < len; i++) write16(f, (unsigned int)(short)(buf[i] / maxV * peak * 32767));
+	fclose(f);
+}
+
+float* newSoundBuffer(float seconds, int& len) {
+	len = (int)(seconds * SAMPLE_RATE);
+	float* buf = new float[len];
+	for (int i = 0; i < len; i++) buf[i] = 0;
+	return buf;
+}
+
+void createSounds() {
+	GetTempPathA(MAX_PATH, soundDir);
+	strcat(soundDir, "ChristmasMarketSounds\\");
+	CreateDirectoryA(soundDir, NULL);
+	int len;
+
+	// --- background music: "Jingle Bells" (J. Pierpont, 1857, public domain) ---
+	const int E = 76, G = 79, C = 72, D = 74, F = 77;
+	const int notes[] = {
+		E, E, E, E, E, E, E, G, C, D, E,
+		F, F, F, F, F, E, E, E, E, E, D, D, E, D, G,
+		E, E, E, E, E, E, E, G, C, D, E,
+		F, F, F, F, F, E, E, E, E, G, G, F, D, C };
+	const float beats[] = {
+		1, 1, 2, 1, 1, 2, 1, 1, 1.5f, 0.5f, 4,
+		1, 1, 1.5f, 0.5f, 1, 1, 1, 0.5f, 0.5f, 1, 1, 1, 1, 2, 2,
+		1, 1, 2, 1, 1, 2, 1, 1, 1.5f, 0.5f, 4,
+		1, 1, 1.5f, 0.5f, 1, 1, 1, 0.5f, 0.5f, 1, 1, 1, 1, 4 };
+	const int noteCount = sizeof(notes) / sizeof(notes[0]);
+	const float beat = 0.3f;                                      // seconds per beat
+	float totalBeats = 0;
+	for (int i = 0; i < noteCount; i++) totalBeats += beats[i];
+
+	float* music = newSoundBuffer(totalBeats * beat + 0.1f, len);
+	float t = 0;
+	for (int i = 0; i < noteCount; i++) {                         // melody
+		float d = beats[i] * beat + 0.4f;
+		addBell(music, len, t, midiToFreq(notes[i]), d < 1.2f ? d : 1.2f, 0.35f, 3.5f);
+		t += beats[i] * beat;
+	}
+	const int bassRoot[16] = { 48, 48, 48, 48, 53, 48, 50, 55, 48, 48, 48, 48, 53, 48, 55, 48 };
+	for (int bar = 0; bar < 16; bar++) {                          // bass: root + fifth per bar
+		addSoft(music, len, bar * 4 * beat, midiToFreq(bassRoot[bar]), 2 * beat, 0.35f);
+		addSoft(music, len, bar * 4 * beat + 2 * beat, midiToFreq(bassRoot[bar] + 7), 2 * beat, 0.28f);
+	}
+	for (int k = 0; k < (int)totalBeats; k++) {                   // sleigh bells on every beat
+		addJingle(music, len, k * beat, k % 2 == 0 ? 0.25f : 0.15f);
+		addJingle(music, len, k * beat + beat / 2, 0.08f);
+	}
+	saveWav("music.wav", music, len, 0.7f);
+	delete[] music;
+
+	// --- effect 1: animations start (rising chime + bells) ---
+	float* fx = newSoundBuffer(1.3f, len);
+	const int up[5] = { 72, 76, 79, 84, 88 };
+	for (int i = 0; i < 5; i++) addBell(fx, len, i * 0.08f, midiToFreq(up[i]), 0.9f, 0.4f, 4);
+	for (int k = 0; k < 6; k++) addJingle(fx, len, 0.05f + k * 0.07f, 0.3f);
+	saveWav("anim_start.wav", fx, len, 0.85f);
+	delete[] fx;
+
+	// --- effect 2: animations stop (falling soft notes) ---
+	fx = newSoundBuffer(1.2f, len);
+	const int down[4] = { 79, 76, 72, 67 };
+	for (int i = 0; i < 4; i++) addSoft(fx, len, i * 0.12f, midiToFreq(down[i]), 0.7f, 0.5f);
+	saveWav("anim_stop.wav", fx, len, 0.85f);
+	delete[] fx;
+
+	// --- effect 3: camera view switch (whoosh + high ding) ---
+	fx = newSoundBuffer(0.7f, len);
+	int whooshLen = (int)(0.35f * SAMPLE_RATE);
+	float lp = 0;
+	for (int i = 0; i < whooshLen; i++) {
+		float p = i / (float)whooshLen;
+		lp += (0.02f + 0.25f * p) * (noise() - lp);               // sweeping low-pass filter
+		fx[i] += 0.9f * lp * sin(PI * p);
+	}
+	addBell(fx, len, 0.3f, midiToFreq(93), 0.4f, 0.25f, 8);
+	saveWav("view_switch.wav", fx, len, 0.85f);
+	delete[] fx;
 }
 
 void soundPath(char* out, const char* file) { sprintf(out, "%s%s", soundDir, file); }
@@ -1675,8 +1805,8 @@ int main(int argc, char** argv) {
 	lastTimeMs = glutGet(GLUT_ELAPSED_TIME);
 	glutTimerFunc(16, Timer, 0);
 
-	findSoundFolder();
-	startMusic();                              // background music starts with the program
+	createSounds();                            // synthesize the .wav files (no files need to be shipped)
+	startMusic();                             // background music starts with the program
 
 	glutMainLoop();
 	return 0;
