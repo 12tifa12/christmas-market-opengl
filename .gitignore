@@ -11,3 +11,6 @@ OpenGL3DTemplate/Release/
 *.obj
 *.pdb
 *.ilk
+
+# submission zip
+*.zip
