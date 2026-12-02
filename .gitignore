@@ -1,0 +1,13 @@
+# course handout (not ours to publish)
+*.pdf
+# build output
+OpenGL3DTemplate/mingw/out/
+OpenGL3DTemplate/Debug/*
+!OpenGL3DTemplate/Debug/glut32.dll
+OpenGL3DTemplate/Release/
+.vs/
+*.user
+*.suo
+*.obj
+*.pdb
+*.ilk
